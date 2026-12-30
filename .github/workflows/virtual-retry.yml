@@ -1,0 +1,129 @@
+name: MU1367 wireless rollback and retry (virtual tests)
+run-name: Verify ccac957 against MU1367 v1.7.3 on virtual Linux hosts
+
+on:
+  push:
+    branches: [ci/mu1367-retry-ccac957]
+
+permissions: {}
+
+jobs:
+  retry:
+    if: github.repository == 'DokuKaefer/MHI2-Carplay-Maps'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        interpreter: [bash, ksh]
+    name: Virtual Linux / ${{ matrix.interpreter }}
+    env:
+      CANDIDATE: ccac9573d511862735ede76053458131e2307ff5
+      BASE: da29383f9cfd48ebdd721faeb28781419fb95fd0
+      INTERPRETER: ${{ matrix.interpreter }}
+    steps:
+      - name: Extract the exact PR and release scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags --filter=blob:none --depth=3 origin "$GITHUB_SHA"
+          test "$(git rev-parse "$GITHUB_SHA^")" = "$CANDIDATE"
+          test "$(git rev-parse "$CANDIDATE^")" = "$BASE"
+          git diff --check "$BASE" "$CANDIDATE"
+          git diff --stat "$BASE" "$CANDIDATE"
+          w=MU1367/wireless-native
+          mkdir -p fixture/repo fixture/checks/original
+          git archive "$GITHUB_SHA" checks/{installer,boundaries,expanded}.py | tar -xf - -C fixture
+          git archive "$CANDIDATE" "$w/openwl-s2/"{test-host.py,actions.sh,control.sh.in,merge-openwl.sh,assemble.py} "$w/v173/actions.sh" | tar -xf - -C fixture/repo
+          for name in actions.sh control.sh.in; do
+            git show "$BASE:$w/openwl-s2/$name" > "fixture/checks/original/$name"
+          done
+          sha256sum fixture/repo/$w/openwl-s2/* fixture/repo/$w/v173/actions.sh fixture/checks/original/*
+
+      - name: Prepare disposable Linux host
+        shell: bash
+        run: |
+          docker build --quiet -t retry-host - <<'DOCKER'
+          FROM debian:trixie-slim
+          RUN apt-get update && apt-get install -y --no-install-recommends python3 ksh93u+m openssl
+          DOCKER
+
+      - name: Reproduce the blocked retry and verify the fix on the same simulated device
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -i --network none --read-only --cap-drop ALL --user 1000:1000 \
+            --tmpfs /tmp:exec,mode=1777 -v "$PWD/fixture:/work:ro" -w /work \
+            retry-host bash -s -- "$INTERPRETER" <<'TEST'
+          set -euo pipefail
+          interpreter=$1
+          bash --version
+          ksh -c 'echo "$KSH_VERSION"'
+          python3 --version
+          test_suite() {
+            python3 -B checks/installer.py "$1" "$2" "$interpreter"
+          }
+
+          # Run the candidate tests on both controllers. Only the missing-directory
+          # assertion may fail on the release, at each write on both starting states.
+          status=0
+          test_suite before regression > /tmp/old 2>&1 || status=$?
+          cat /tmp/old
+          test "$status" = 1
+          grep -Fxq 'FAILED (failures=4)' /tmp/old
+          test "$(grep -Fc 'self.assertFalse(os.path.lexists(self.r / "mnt/app/wlcp"))' /tmp/old)" = 4
+          for base in car test5; do
+            for key in k00 k01; do
+              grep -Fq "(base='$base', key='$key') ... FAIL" /tmp/old
+            done
+          done
+          test_suite after regression 2>&1 | tee /tmp/new
+          grep -Fq 'Ran 2 tests' /tmp/new
+          grep -Fxq 'OK' /tmp/new
+
+          for phase in before after; do
+            test_suite "$phase" matrix | tee /tmp/cases
+            count=4
+            if [ "$phase" = after ]; then count=38; fi
+            grep -Fxq "MATRIX_PASS $count cases" /tmp/cases
+            test "$(grep -c '^PASS ' /tmp/cases)" = "$count"
+            grep -Fxq 'PASS rollback-retained-pairing' /tmp/cases
+            if [ "$phase" = before ]; then
+              test "$(grep -c 'CONTROL manually removed' /tmp/cases)" = 3
+            else
+              grep -Fxq 'PASS old-rollback-new-SD-keeps-existing-empty-directories' /tmp/cases
+            fi
+            test_suite "$phase" existing 2>&1 | tee /tmp/existing
+            grep -Fq 'Ran 5 tests' /tmp/existing
+            grep -Fq 'needs real wlcp-guard.sh and wlcpd' /tmp/existing
+            grep -Fxq 'OK (skipped=1)' /tmp/existing
+          done
+
+          # Seven dummy Bluetooth files and twelve other synthetic targets.
+          test_suite after expanded 2>&1 | tee /tmp/expanded
+          test "$(grep -c '^TARGET ' /tmp/expanded)" = 19
+          grep -Fq 'TARGET k18 /mnt/system/' /tmp/expanded
+          grep -Fq 'Ran 4 tests' /tmp/expanded
+          grep -Fxq 'OK' /tmp/expanded
+          TEST
+
+      - name: Summarize virtual test evidence
+        shell: bash
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<'SUMMARY'
+          ## Wireless install retry after automatic rollback
+
+          **Virtual Linux tests only.** Device commands and restarts were simulated. All payloads were inert. No real firmware, QNX runtime, head unit, vehicle or physical power cut was involved.
+
+          | Check | Release `da29383` | Candidate `ccac957` |
+          | --- | --- | --- |
+          | Directory check after injected failures | 4 expected failures | Both regression tests passed |
+          | Menu retry on the same persistent files | Blocked until the two empty fixture directories were removed | Reached `V173_COMPLETE` after restart |
+          | Menu and boundary scenarios | 4 expected outcomes | 38 expected outcomes, including refusals |
+          | Selected existing tests | 4 passed, 1 GPS test skipped | 4 passed, 1 GPS test skipped |
+          | Synthetic 791 targets | Not run | 4 tests passed, including retries at 19 positions on two starting states |
+
+          The GPS switch test requires unavailable receiver files. A new simulated SD still leaves directories from an older rollback in place.
+          SUMMARY
