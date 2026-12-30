@@ -1,0 +1,106 @@
+name: MU1367 wireless recovery (virtual tests)
+run-name: Verify c65919d against MU1367-v1.7.3 on virtual Linux hosts
+
+on:
+  push:
+    branches: [ci/mu1367-recovery-c65919d]
+
+permissions: {}
+
+jobs:
+  recovery:
+    if: github.repository == 'DokuKaefer/MHI2-Carplay-Maps'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        interpreter: [bash, ksh]
+    name: Virtual Linux / ${{ matrix.interpreter }}
+    env:
+      CANDIDATE: c65919d284caa583b3f36d9c39ae14ca82d04707
+      BASE: da29383f9cfd48ebdd721faeb28781419fb95fd0
+      INTERPRETER: ${{ matrix.interpreter }}
+    steps:
+      - name: Extract the exact PR and release scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags --filter=blob:none --depth=4 origin "$GITHUB_SHA"
+          test "$(git rev-parse "$CANDIDATE^")" = "$BASE"
+          git merge-base --is-ancestor "$CANDIDATE" "$GITHUB_SHA"
+          git diff --check "$BASE" "$CANDIDATE"
+          git diff --stat "$BASE" "$CANDIDATE"
+          w=MU1367/wireless-native
+          mkdir -p fixture/repo fixture/checks/original
+          git show "$GITHUB_SHA:checks/installer.py" > fixture/checks/installer.py
+          git archive "$CANDIDATE" "$w/openwl-s2/"{test-host.py,actions.sh,control.sh.in,merge-openwl.sh} "$w/v173/actions.sh" | tar -xf - -C fixture/repo
+          for name in actions.sh control.sh.in; do
+            git show "$BASE:$w/openwl-s2/$name" > "fixture/checks/original/$name"
+          done
+          sha256sum fixture/repo/$w/openwl-s2/{test-host.py,actions.sh,control.sh.in}
+
+      - name: Prepare disposable Linux host
+        shell: bash
+        run: |
+          docker build --quiet -t recovery-host - <<'DOCKER'
+          FROM debian:trixie-slim
+          RUN apt-get update && apt-get install -y --no-install-recommends python3 ksh93u+m openssl
+          DOCKER
+
+      - name: Reproduce the failed rename and verify recovery on the same simulated device
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -i --network none --read-only --cap-drop ALL --user 1000:1000 \
+            --tmpfs /tmp:exec,mode=1777 -v "$PWD/fixture:/work:ro" -w /work \
+            recovery-host bash -s -- "$INTERPRETER" <<'TEST'
+          set -euo pipefail
+          interpreter=$1
+          bash --version
+          ksh -c 'echo "$KSH_VERSION"'
+          python3 --version
+          test_suite() {
+            python3 -B checks/installer.py "$1" "$2" "$interpreter"
+          }
+
+          # The same two new tests must reproduce the exact error on the release.
+          status=0
+          test_suite before regression > /tmp/old 2>&1 || status=$?
+          cat /tmp/old
+          test "$status" = 1
+          test "$(grep -c 'OPENWL_FAIL=INSTALLED_RECEIPT_CORRUPT' /tmp/old)" = 2
+          grep -Fq 'FAILED (failures=2)' /tmp/old
+          test_suite after regression 2>&1 | tee /tmp/new
+          grep -Fq 'Ran 2 tests' /tmp/new
+          grep -qx 'OK' /tmp/new
+
+          for phase in before after; do
+            test_suite "$phase" matrix | tee /tmp/cases
+            count=37
+            if [ "$phase" = after ]; then count=41; fi
+            grep -Fxq "MATRIX_PASS $count cases" /tmp/cases
+            test_suite "$phase" existing 2>&1 | tee /tmp/selected
+            grep -Fq 'Ran 6 tests' /tmp/selected
+            grep -Fq 'OK (skipped=1)' /tmp/selected
+          done
+          TEST
+
+      - name: Summarize virtual test evidence
+        shell: bash
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<'SUMMARY'
+          ## Wireless recovery on a simulated head unit
+
+          **Virtual Linux tests only.** The fixture runs the installer scripts with two text files and simulated device utilities. No firmware, QNX, vehicle or physical power cut was involved.
+
+          | Check | Release `da29383` | Candidate `c65919d` |
+          | --- | --- | --- |
+          | Failed rename before `prepared` | Expected `INSTALLED_RECEIPT_CORRUPT` reproduced with and without pairing | Both new tests passed |
+          | Menu and state scenarios | 37 expected outcomes | 41 expected outcomes |
+          | Selected existing tests | 5 passed, 1 skipped | 5 passed, 1 skipped |
+
+          The scenarios include expected refusals and known limitations. The GPS switch test needs unavailable receiver files. A previously saved release controller still fails with an updated simulated SD.
+          SUMMARY
